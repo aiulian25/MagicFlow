@@ -256,7 +256,7 @@
             </div>
             <h2 id="drop-title" class="font-headline-lg text-headline-lg text-on-surface mb-sm">Drop your images here</h2>
             <p id="drop-subtitle" class="font-body-lg text-body-lg text-on-surface-variant max-w-md mx-auto">
-                Drag and drop individual files or entire folders. Supports RAW, PNG, JPEG, WEBP and more.
+                Drag and drop individual files or entire folders. Supports RAW, PNG, JPEG, WebP and more.
             </p>
             <div class="mt-lg flex gap-md flex-wrap justify-center">
                 <button id="select-files-btn"
@@ -1502,13 +1502,23 @@ let MAX_BYTES = 50 * 1024 * 1024;
 // server would accept. Replaced from /config at startup.
 let RAW_EXTS = new Set(['.cr2', '.cr3', '.nef', '.arw', '.dng', '.raf', '.orf', '.rw2', '.pef', '.srw']);
 
+// One rule for turning extensions into the format names shown to a user, so a
+// list built from them does not read "TIF, TIFF". Anything unlisted is its own
+// extension in capitals.
+const FORMAT_LABELS = {
+    '.jpg': 'JPEG', '.jpeg': 'JPEG', '.tif': 'TIFF', '.tiff': 'TIFF',
+    '.webp': 'WebP', '.webm': 'WebM',
+};
+const formatLabel = ext => FORMAT_LABELS[ext] || ext.replace(/^\./, '').toUpperCase();
+const formatNames = exts => [...new Set([...exts].map(formatLabel))];
+
 // Mirrors utils.validate_file: extension must be allowed, and the MIME must be
 // allowed unless it is absent or the extension is a RAW one.
 function typeRejection(file) {
     const ext = ('.' + file.name.split('.').pop()).toLowerCase();
     if (!ALLOWED_EXTS.has(ext)) {
         return 'Unsupported type "' + ext + '". ' + (unavailableInputReason(ext) || 'Accepted: ' +
-            [...ALLOWED_EXTS].map(e => e.replace(/^\./, '').toUpperCase()).join(', '));
+            formatNames(ALLOWED_EXTS).join(', '));
     }
     if (RAW_EXTS.has(ext)) return null;
     const mime = (file.type || '').split(';')[0].trim().toLowerCase();
@@ -2778,6 +2788,42 @@ formatSelect.addEventListener('change', () => {
 // Fallback only — MODES.*.accept is overwritten from GET /config after load
 const ALL_INPUT_ACCEPT = '.jpg,.jpeg,.png,.apng,.webp,.gif,.bmp,.tga,.tif,.tiff,.psd,.heic,.heif,.avif,.cr2,.cr3,.nef,.arw,.dng,.raf,.orf,.rw2,.pef,.srw';
 
+// The drop-zone copy names formats, so it may name only what this build can
+// actually take: the capability probe withholds a format with a reason rather
+// than advertising it (see unavailableInputReason), and loadConfig() rebuilds
+// these lines from GET /config. An image whose delegate is missing — camera RAW
+// in the published one — therefore stops claiming it.
+// Each group lists the extensions that prove its name. RAW is a family, read
+// from the probed set at call time instead of written out.
+const DROP_FORMAT_GROUPS = {
+    combine: () => [['RAW', [...RAW_EXTS]], ['PNG', ['.png']], ['JPEG', ['.jpg', '.jpeg']], ['WebP', ['.webp']]],
+    convert: () => [['RAW', [...RAW_EXTS]], ['HEIC', ['.heic', '.heif']], ['PSD', ['.psd']]],
+};
+const DROP_SUBTITLE = {
+    combine: names => `Drag and drop individual files or entire folders.${names.length ? ` Supports ${names.join(', ')} and more.` : ''}`,
+    // No leading article: the list is whatever /config returns, in its order, so
+    // "a"/"an" cannot be fixed in the template ("a APNG", "an MP4").
+    extract: names => names.length
+        ? `Splits ${joinNames(names, 'and')} into individual frames.`
+        : 'Drop one animated file to split it into individual frames.',
+    convert: names => `Drop images to convert them all to one format.${names.length ? ` ${joinNames(names, 'and')} accepted as input.` : ''}`,
+};
+
+function joinNames(names, conjunction) {
+    if (names.length < 2) return names.join('');
+    return names.slice(0, -1).join(', ') + ' ' + conjunction + ' ' + names[names.length - 1];
+}
+
+function dropFormatNames(mode) {
+    // Extract's list is already exactly what the probe said can be split apart.
+    if (mode === 'extract') return formatNames(EXPLODE_EXTS);
+    return DROP_FORMAT_GROUPS[mode]()
+        .filter(([, exts]) => exts.some(ext => ALLOWED_EXTS.has(ext)))
+        .map(([name]) => name);
+}
+
+const dropSubtitle = mode => DROP_SUBTITLE[mode](dropFormatNames(mode));
+
 const MODES = {
     combine: {
         btn: 'mode-combine-btn',
@@ -2788,7 +2834,7 @@ const MODES = {
         drop: {
             icon: 'upload_file',
             title: 'Drop your images here',
-            subtitle: 'Drag and drop individual files or entire folders. Supports RAW, PNG, JPEG, WEBP and more.',
+            subtitle: dropSubtitle('combine'),
         },
         handle: handleCombineFiles, clear: clearCombineFiles, render: renderCards,
     },
@@ -2801,7 +2847,7 @@ const MODES = {
         drop: {
             icon: 'grid_view',
             title: 'Drop one animated file',
-            subtitle: 'Drop a GIF, WebP, APNG, PNG, TIFF, PDF, MP4 or WebM to split it into individual frames.',
+            subtitle: dropSubtitle('extract'),
         },
         handle: handleExtractFile, clear: clearExtractFile, render: renderExtractCard,
     },
@@ -2814,7 +2860,7 @@ const MODES = {
         drop: {
             icon: 'swap_horiz',
             title: 'Drop images to convert',
-            subtitle: 'Drop images to convert them all to one format. RAW, HEIC and PSD accepted as input.',
+            subtitle: dropSubtitle('convert'),
         },
         handle: handleConvertFiles, clear: clearConvertFiles, render: renderConvertCards,
     },
@@ -5023,18 +5069,23 @@ async function loadConfig() {
         MAX_BYTES = CONFIG.max_file_size;
     }
 
-    // Re-apply the active mode's accept lists without clearing in-progress work
+    // Re-apply the active mode's accept lists and drop-zone copy without
+    // clearing in-progress work
+    // Driven by the templates, not the mode registry: a future mode added
+    // without copy of its own keeps its literal subtitle instead of throwing
+    // halfway through loadConfig, which also sets caps and capabilities.
+    for (const name in DROP_SUBTITLE) MODES[name].drop.subtitle = dropSubtitle(name);
+    document.getElementById('drop-subtitle').textContent = MODES[state.mode].drop.subtitle;
     document.getElementById('file-input').setAttribute('accept', MODES[state.mode].accept);
     document.getElementById('folder-input').setAttribute('accept', MODES.combine.accept);
 
     // Settings view: real container path, caps and format lists
-    const extLabel = e => e.replace(/^\./, '').toUpperCase();
     const outDirEl = document.getElementById('settings-output-dir');
     if (outDirEl && CONFIG.output_dir) outDirEl.textContent = CONFIG.output_dir;
     const fmtsEl = document.getElementById('settings-formats');
     if (fmtsEl && Array.isArray(CONFIG.allowed_input_exts) && Array.isArray(CONFIG.animation_output_formats)) {
-        fmtsEl.textContent = 'Input: ' + CONFIG.allowed_input_exts.map(extLabel).join(', ') +
-            ' — Output: ' + CONFIG.animation_output_formats.map(f => f.toUpperCase()).join(', ');
+        fmtsEl.textContent = 'Input: ' + formatNames(CONFIG.allowed_input_exts).join(', ') +
+            ' — Output: ' + formatNames(CONFIG.animation_output_formats.map(f => '.' + f)).join(', ');
     }
     applyCapabilities();
 
