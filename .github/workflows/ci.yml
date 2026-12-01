@@ -123,14 +123,19 @@ jobs:
         run: |
           mkdir -p test-results
           MAGICFLOW_VERSION=ci MAGICFLOW_BUILD_IMAGE=magicflow:ci scripts/build-release.sh --network host > test-results/build.log 2>&1
+      # Trivy's own container rather than the action: the action's installer
+      # step failed on the runner before the scan ever ran, and this keeps the
+      # scanner pinned by digest like everything else the build depends on.
       - name: Fail on any HIGH/CRITICAL that upstream has already fixed
-        uses: aquasecurity/trivy-action@dc5a429b52fcf669ce959baa2c2dd26090d2a6c4 # v0.32.0
-        with:
-          image-ref: magicflow:ci
-          scanners: vuln
-          severity: HIGH,CRITICAL
-          ignore-unfixed: true
-          exit-code: '1'
+        run: |
+          mkdir -p "$HOME/.cache/trivy"
+          docker run --rm \
+            -v /var/run/docker.sock:/var/run/docker.sock \
+            -v "$HOME/.cache/trivy:/root/.cache/trivy" \
+            aquasec/trivy@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36 \
+            image --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed \
+                  --exit-code 1 --no-progress magicflow:ci \
+            | tee test-results/trivy.log
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
