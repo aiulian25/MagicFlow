@@ -128,6 +128,45 @@ class DetectionTest(unittest.TestCase):
     def test_a_still_png_is_not_mistaken_for_an_animation(self):
         self.assertFalse(utils.is_apng(FIXTURES / "frame_00.png"))
 
+    def test_metadata_ahead_of_actl_does_not_hide_the_animation(self):
+        """A colour profile or XMP packet can be any size, and acTL sits after
+        it. Scanning a fixed 64 KiB window reported such a file as a still, so
+        the same animation decoded to one frame or to many depending only on
+        how much metadata it carried."""
+        import struct, zlib
+        def chunk(kind, payload):
+            return (struct.pack(">I", len(payload)) + kind + payload
+                    + struct.pack(">I", zlib.crc32(kind + payload) & 0xFFFFFFFF))
+        def animated_png(padding):
+            pixels = zlib.compress((b"\0" + b"\xff\0\0\xff" * 4) * 4)
+            return (b"\x89PNG\r\n\x1a\n"
+                    + chunk(b"IHDR", struct.pack(">IIBBBBB", 4, 4, 8, 6, 0, 0, 0))
+                    + (chunk(b"iTXt", b"pad\0\0\0\0\0" + b"P" * padding) if padding else b"")
+                    + chunk(b"acTL", struct.pack(">II", 2, 0))
+                    + chunk(b"fcTL", struct.pack(">IIIIIHHBB", 0, 4, 4, 0, 0, 1, 10, 0, 0))
+                    + chunk(b"IDAT", pixels) + chunk(b"IEND", b""))
+        for padding in (0, 60_000, 70_000, 300_000):
+            with self.subTest(metadata_bytes=padding):
+                sample = FIXTURES / f"padded-{padding}.png"
+                sample.write_bytes(animated_png(padding))
+                self.assertTrue(utils.is_apng(sample),
+                                f"acTL behind {padding} bytes of metadata was missed")
+
+    def test_the_four_characters_inside_a_text_chunk_are_not_an_animation(self):
+        """Searching raw bytes also matched acTL where it is just payload."""
+        import struct, zlib
+        def chunk(kind, payload):
+            return (struct.pack(">I", len(payload)) + kind + payload
+                    + struct.pack(">I", zlib.crc32(kind + payload) & 0xFFFFFFFF))
+        still = (b"\x89PNG\r\n\x1a\n"
+                 + chunk(b"IHDR", struct.pack(">IIBBBBB", 4, 4, 8, 6, 0, 0, 0))
+                 + chunk(b"tEXt", b"Comment\0mentions acTL in passing")
+                 + chunk(b"IDAT", zlib.compress((b"\0" + b"\xff\0\0\xff" * 4) * 4))
+                 + chunk(b"IEND", b""))
+        sample = FIXTURES / "mentions-actl.png"
+        sample.write_bytes(still)
+        self.assertFalse(utils.is_apng(sample))
+
     def test_detection_survives_files_that_are_not_png_at_all(self):
         for name in ("delta.gif", "layers.psd"):
             with self.subTest(name=name):

@@ -163,6 +163,16 @@ class TimelineBuilderTest(unittest.TestCase):
         self.assertIn(f"option framerate {utils.CONCAT_FRAMERATE_HINT}", body)
         self.assertGreaterEqual(utils.CONCAT_FRAMERATE_HINT, 100)
 
+    def test_a_quote_in_a_path_cannot_break_out_of_the_concat_entry(self):
+        """The list is fed to ffmpeg with -safe 0 and its paths are quoted. No
+        caller supplies an apostrophe today, but one would otherwise close the
+        quoted string and change which files get read."""
+        body = utils.build_concat_list(["/t/it's/a.png"], [10])
+        entry = body.splitlines()[0]
+        self.assertEqual(entry, r"file '/t/it'\''s/a.png'")
+        # Exactly one path, however it is spelled.
+        self.assertEqual(len([line for line in body.splitlines() if line.startswith("file ")]), 1)
+
     def test_a_timeline_is_used_only_when_it_fits_the_frames(self):
         """Delays that cannot address the prepared frames are dropped rather
         than applied to the wrong ones."""

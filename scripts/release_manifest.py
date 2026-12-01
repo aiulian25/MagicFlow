@@ -15,15 +15,20 @@ files = {str(p.relative_to(root)): digest(p) for p in sorted(root.rglob('*'))
 files['/entrypoint.sh'] = digest(Path('/entrypoint.sh'))
 source_hash = hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest()
 from capabilities import detect
+build_inputs = json.loads((root / 'build-inputs.json').read_text())
 manifest = {
     'schema_version': 1,
     'version': os.environ['MAGICFLOW_VERSION'],
     'revision': os.environ['MAGICFLOW_REVISION'],
     'source_sha256': source_hash,
+    # Mirrored out of build_inputs so it sits beside the rest of the build's
+    # identity: /config reports exactly the manifest's top-level identity keys,
+    # and verify-deployment.py asserts the two agree key for key.
+    'package_snapshot': build_inputs.get('debian_snapshot'),
     'architecture': platform.machine(),
     'python': platform.python_version(),
     'files': files,
-    'build_inputs': json.loads((root / 'build-inputs.json').read_text()),
+    'build_inputs': build_inputs,
     'system_packages': subprocess.check_output(['dpkg-query', '-W', '-f=${Package}=${Version}\n'], text=True).splitlines(),
     'capabilities': detect(),
 }

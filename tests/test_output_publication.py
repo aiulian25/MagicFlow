@@ -195,6 +195,40 @@ class OutputPublicationTest(unittest.TestCase):
 
     # ── Nothing incomplete ever gets an identity ──────────────────────────────
 
+    def test_a_long_custom_name_is_refused_cleanly_not_by_the_filesystem(self):
+        """sanitize_filename promised at most MAX_FILENAME_LENGTH but, when the
+        "suffix" was longer than the cap, the slice counted from the END and
+        returned a name LONGER than it was given — which reached os.link and
+        failed there as ENAMETOOLONG, surfacing as a 500 that quoted the
+        internal staging path back to the caller."""
+        from utils import MAX_FILENAME_LENGTH, sanitize_filename
+        for label, candidate in (("long stem", "x" * 400),
+                                 ("long suffix", "x" * 60 + "." + "y" * 300),
+                                 ("all suffix", "." + "y" * 400),
+                                 ("empty", "")):
+            with self.subTest(label):
+                self.assertLessEqual(len(sanitize_filename(candidate)), MAX_FILENAME_LENGTH)
+
+        # And the route says so rather than quietly producing a different,
+        # shorter name than the caller asked for.
+        status, payload = self.combine(custom_name="x" * 60 + "." + "y" * 300)
+        self.assertEqual(status, 400, payload)
+        self.assertIn("at most", payload["detail"])
+
+        status, payload = self.combine(custom_name="within_the_cap")
+        self.assertEqual(status, 200, payload)
+        self.assertLessEqual(len(payload["output_filename"]), 255)
+
+    def test_an_unexpected_failure_does_not_quote_internals_at_the_caller(self):
+        """Any unhandled error used to be reflected as str(exc), which put the
+        scratch path and staging descriptor into the HTTP response."""
+        with encoder(shell_encoder("printf PARTIAL > '{out}'; exit 1")):
+            status, payload = self.combine()
+        self.assertEqual(status, 500, payload)
+        detail = payload.get("detail", "") if isinstance(payload, dict) else str(payload)
+        for leak in ("/data/", "/proc/", "/app/", "/tmp/"):
+            self.assertNotIn(leak, detail, f"response disclosed {leak}: {detail!r}")
+
     def test_a_failed_encode_publishes_nothing(self):
         """The reproduced defect: the encoder wrote into the library directly, so
         a non-zero exit left its partial file listed in My Files."""

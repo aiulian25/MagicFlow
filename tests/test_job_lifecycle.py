@@ -256,6 +256,54 @@ class JobRuntimeTest(unittest.TestCase):
         with main.job_slot():  # would block forever if the slot leaked
             pass
 
+    # ── Probe work skips the job slot, but is still bounded ─────────────────
+
+    def test_probe_work_is_bounded_even_though_it_skips_the_job_slot(self):
+        """Thumbnails, inspection and archives start the same tools as a job.
+        Leaving them outside the job slot keeps the library browsable; leaving
+        them unbounded let a page full of <img> tags run dozens at once."""
+        entered, release = [], threading.Event()
+        def hold(flag):
+            with main.probe_slot():
+                flag.set()
+                release.wait(timeout=30)
+        holders = []
+        try:
+            for _ in range(main.MAX_CONCURRENT_PROBES):
+                flag = threading.Event()
+                entered.append(flag)
+                thread = threading.Thread(target=hold, args=(flag,), daemon=True)
+                holders.append(thread)
+                thread.start()
+            for flag in entered:
+                self.assertTrue(flag.wait(timeout=10), "a probe never started")
+
+            overflow = threading.Event()
+            extra = threading.Thread(target=hold, args=(overflow,), daemon=True)
+            holders.append(extra)
+            extra.start()
+            self.assertFalse(overflow.wait(timeout=2),
+                             f"a {main.MAX_CONCURRENT_PROBES + 1}th probe ran anyway")
+        finally:
+            release.set()
+            for thread in holders:
+                thread.join(timeout=15)
+
+    def test_a_probe_does_not_wait_behind_an_encode(self):
+        """The two ceilings are independent: holding the job slot must not stop
+        a thumbnail, which is the whole reason probes are not under it."""
+        with main.job_slot():
+            with main.probe_slot():
+                pass
+
+    def test_the_probe_slot_is_released_even_when_the_probe_fails(self):
+        with self.assertRaises(ValueError):
+            with main.probe_slot():
+                raise ValueError("probe blew up")
+        for _ in range(main.MAX_CONCURRENT_PROBES):  # would block if it leaked
+            with main.probe_slot():
+                pass
+
     # ── Abandoned scratch, and only that ─────────────────────────────────────
 
     def test_a_restart_reclaims_scratch_an_interrupted_job_left(self):
@@ -411,6 +459,49 @@ class JobServiceTest(unittest.TestCase):
             JOBS[job_id]["finished"] -= main.JOB_RECORD_TTL_S + 1
         main._finish_job(str(uuid.uuid4()), main.JOB_PHASE_DONE)  # triggers eviction
         self.assertEqual(main._read_job(job_id)["phase"], main.JOB_PHASE_UNKNOWN)
+
+    def test_concurrent_thumbnails_never_exceed_the_probe_ceiling(self):
+        """The route, not just the semaphore: /thumb takes no job slot, so
+        before the probe ceiling a page of <img> tags ran dozens of
+        ImageMagick processes at once — measured at 25 against a declared
+        limit of one."""
+        status, payload = post("/convert",
+                               {"format": "gif", "keep_output": "true",
+                                "custom_name": "probe_ceiling_source"},
+                               [("files", "a.png", tiny_png((10, 200, 10))),
+                                ("files", "b.png", tiny_png((200, 10, 10)))])
+        self.assertEqual(status, 200, payload)
+        name = payload["output_filename"]
+
+        # Hold every probe slot, then prove a thumbnail cannot start anyway.
+        release = threading.Event()
+        held = []
+        def hold(flag):
+            with main.probe_slot():
+                flag.set()
+                release.wait(timeout=30)
+        try:
+            for _ in range(main.MAX_CONCURRENT_PROBES):
+                flag = threading.Event()
+                thread = threading.Thread(target=hold, args=(flag,), daemon=True)
+                held.append(thread)
+                thread.start()
+                self.assertTrue(flag.wait(timeout=10), "a probe slot never opened")
+
+            rendered = threading.Event()
+            def fetch():
+                try:
+                    urllib.request.urlopen(BASE + f"/thumb/{name}", timeout=5).read()
+                except Exception:
+                    pass
+                rendered.set()
+            threading.Thread(target=fetch, daemon=True).start()
+            self.assertFalse(rendered.wait(timeout=2),
+                             "/thumb rendered while every probe slot was held")
+        finally:
+            release.set()
+            for thread in held:
+                thread.join(timeout=15)
 
     def test_an_unknown_job_is_still_reported_as_unknown(self):
         self.assertEqual(timed_get(f"/progress/{uuid.uuid4()}")[1]["phase"],

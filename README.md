@@ -185,7 +185,7 @@ Do not prune the retained image until the upgrade and backup are accepted.
 | Setting | Default | Notes |
 |---------|---------|-------|
 | Port / binding | `127.0.0.1:3876` | Loopback only. Change the `ports` mapping in `docker-compose.yml`; see [Hosting on a LAN](#hosting-on-a-lan). |
-| `MAGICFLOW_ALLOWED_ORIGINS` | unset | Only needed when a reverse proxy rewrites `Host`. Comma-separated browser-visible origins, e.g. `https://magicflow.example.com`. |
+| `MAGICFLOW_ALLOWED_ORIGINS` | unset | **Required when the app is not reached on `localhost`.** Comma-separated browser-visible origins, e.g. `https://magicflow.example.com`. MagicFlow answers only to loopback names and the hosts named here; any other `Host` gets `421`. That is what stops DNS rebinding — a name an attacker owns, pointed at your loopback address, arrives with matching `Origin` and `Host` and would otherwise look same-site. |
 | Max file size | 50 MB | Per uploaded file. |
 | Max files per job | 60 | |
 | Max upload per job | 1 GiB | All files of one job together (`MAGICFLOW_MAX_TOTAL_UPLOAD_BYTES`). A larger body is refused before it is read. |
@@ -194,6 +194,7 @@ Do not prune the retained image until the upgrade and backup are accepted.
 | Max decoded pixels | 2000 MP | Per job (`MAGICFLOW_MAX_DECODED_PIXELS`). Input bytes don't bound decoded size — a 1 MB PNG can be 300 MP. |
 | Free disk reserve | 1 GiB | A job is refused with `507` below this (`MAGICFLOW_MIN_FREE_DISK_BYTES`) rather than failing part-way. |
 | Concurrent conversions | 1 | Media work is CPU-bound, so jobs run one at a time; up to 4 more wait (the UI shows "Waiting for the converter") and further requests get `503` rather than piling up. |
+| Concurrent previews | 4 | Thumbnails, inspection and archive building stay outside the conversion queue so browsing never waits behind an encode, but they run the same tools and so have a ceiling of their own. |
 | Job time budget | 10 min | Total per conversion, across all its steps. A job that overruns is stopped — together with any encoder it started — and reports `504`. |
 
 Runtime data lives under `/data/{input,output,tmp,config}` inside the container. The default
@@ -281,6 +282,31 @@ python3 scripts/verify-deployment.py magicflow:local /tmp/magicflow-release-chec
 
 If the builder bridge has broken DNS, append `--network host` to the build command
 where Docker supports it; this affects build-time networking only.
+
+#### Security patch releases
+
+The Debian snapshot is pinned, so **rebuilding alone never picks up a security fix** — the
+pin has to move. The weekly `vulnerabilities` CI job fails when a HIGH/CRITICAL with a
+published fix appears against the pinned set, which is the signal to cut a patch release:
+
+```bash
+# 1. Pick a snapshot date that carries the fix and confirm it is published.
+curl -sLo /dev/null -w '%{http_code}\n' https://snapshot.debian.org/archive/debian/20260101T000000Z/dists/bookworm/Release
+
+# 2. Move the pin in BOTH places — they must agree.
+#    Dockerfile (two occurrences, debian and debian-security) and build/inputs.json
+
+# 3. Rebuild and confirm the fixable count is back to zero.
+MAGICFLOW_VERSION=x.y.z MAGICFLOW_BUILD_IMAGE=magicflow:x.y.z scripts/build-release.sh
+trivy image --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed magicflow:x.y.z
+```
+
+Bumping the date is enough for packages the image installs. Packages the **base image**
+carries (zlib, pam, apt) are only reached because the build resolves the upgrade and the
+install in one `dist-upgrade` pass — see `scripts/fetch-debs.py --upgrade`. If a base
+package is still flagged after a bump, the fix has not reached that snapshot yet; check
+`https://snapshot.debian.org/mr/binary/<package>/` for when it landed. A running image
+reports the date it was built against as `package_snapshot` in `/config`.
 
 The build script records the Git revision with `-dirty` when the checkout contains changes.
 Each image also records an aggregate SHA-256 of the installed source/assets/locks, so an

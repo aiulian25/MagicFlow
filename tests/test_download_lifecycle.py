@@ -213,23 +213,44 @@ class DownloadLifecycleTest(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertEqual(request(path, origin=FOREIGN_ORIGIN)[0], 200)
 
-    def test_proxy_host_is_trusted_when_origin_matches_it(self):
-        """Behind a reverse proxy, Origin and Host both carry the public name."""
-        proxy_host = "magicflow.example.com"
+    def test_a_matching_origin_and_host_pair_is_not_enough(self):
+        """An attacker who rebinds a name they own at this address makes the
+        browser send that name as BOTH Origin and Host. The pair agreeing says
+        only that the client is self-consistent, so it must not grant a write;
+        an unrecognised host is refused outright."""
+        rebound = "magicflow.example.com"
         status, _ = request(f"/files/{KEPT_NAME}", method="DELETE",
-                            origin=f"https://{proxy_host}", host=proxy_host)
-        self.assertEqual(status, 200)
+                            origin=f"https://{rebound}", host=rebound)
+        self.assertEqual(status, 421)
+        self.assertTrue(self.kept.exists())
+
+    def test_rebinding_cannot_read_the_library_either(self):
+        """Reads are unprotected by Origin because a foreign page cannot see the
+        response — which stops being true once rebinding makes it same-origin."""
+        for path in ("/files", f"/download/{KEPT_NAME}"):
+            with self.subTest(path=path):
+                self.assertEqual(request(path, host="magicflow.example.com")[0], 421)
+
+    def test_loopback_names_are_accepted(self):
+        for hostname in (f"127.0.0.1:{PORT}", f"localhost:{PORT}", f"magicflow.localhost:{PORT}"):
+            with self.subTest(host=hostname):
+                self.assertEqual(request("/health", host=hostname)[0], 200)
 
     def test_allowed_origins_override_covers_host_rewriting_proxies(self):
         configured = "https://magicflow.example.com"
         self.assertFalse(main._origin_is_trusted(configured, "backend:3876"))
-        original = main.ALLOWED_ORIGINS
+        original_origins, original_hosts = main.ALLOWED_ORIGINS, main.ALLOWED_ORIGIN_HOSTNAMES
         main.ALLOWED_ORIGINS = frozenset({configured})
+        main.ALLOWED_ORIGIN_HOSTNAMES = frozenset({"magicflow.example.com"})
         try:
             self.assertTrue(main._origin_is_trusted(configured, "backend:3876"))
             self.assertFalse(main._origin_is_trusted(FOREIGN_ORIGIN, "backend:3876"))
+            # The configured name now answers; an unrelated one still does not.
+            self.assertTrue(main._host_is_trusted("magicflow.example.com"))
+            self.assertFalse(main._host_is_trusted("elsewhere.invalid"))
         finally:
-            main.ALLOWED_ORIGINS = original
+            main.ALLOWED_ORIGINS = original_origins
+            main.ALLOWED_ORIGIN_HOSTNAMES = original_hosts
 
 
 if __name__ == "__main__":

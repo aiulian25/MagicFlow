@@ -31,6 +31,7 @@ import signal
 import subprocess
 import threading
 import tempfile
+import traceback
 import time
 import uuid
 import zipfile
@@ -51,6 +52,7 @@ from fastapi.staticfiles import StaticFiles
 from utils import (
     ALLOWED_MIME_TYPES,
     ICO_SIZES,
+    MAX_FILENAME_LENGTH,
     validate_avif_still,
     PROCESSING_POLICY,
     color_normalization_args,
@@ -179,6 +181,19 @@ TEMP_OUTPUT_TTL_S = 3600  # how long an undownloaded temporary output survives
 MAX_CONCURRENT_JOBS = 1
 MAX_WAITING_JOBS = 4
 
+# Thumbnails, inspection and archive building deliberately stay OUTSIDE the job
+# slot, so browsing the library never waits behind an encode. They still need a
+# ceiling of their own: they start the same tools, the ImageMagick policy grants
+# each process 2 GiB, and the request thread pool would otherwise admit dozens
+# at once — which is how a page full of <img> tags could exhaust the box.
+MAX_CONCURRENT_PROBES = 4
+PROBE_WAIT_S = 20
+
+# Escape hatch for the one legitimate privileged caller: the test harness runs
+# the app directly with --entrypoint, bypassing the drop that the entrypoint
+# normally performs.
+ALLOW_ROOT_VARIABLE = "MAGICFLOW_ALLOW_ROOT"
+
 # A job's total wall-clock budget. Every step also has its own ceiling, but a
 # job with many inputs runs many steps, so without a job-wide budget one stuck
 # conversion could hold the only slot for hours.
@@ -209,12 +224,21 @@ _jobs_lock = threading.Lock()
 
 # One job at a time, plus a bounded line of waiters.
 _job_slot = threading.BoundedSemaphore(MAX_CONCURRENT_JOBS)
+_probe_slot = threading.BoundedSemaphore(MAX_CONCURRENT_PROBES)
 _queue_lock = threading.Lock()
 _waiting_jobs = 0
 
 # Children this process has started, so a timeout or a shutdown can stop them.
 _live_processes: set[subprocess.Popen] = set()
 _processes_lock = threading.Lock()
+
+# Every change to the temporary-output registry is a read-modify-write, and the
+# two kinds of caller run at the same time: a producer claiming its output is
+# in a worker thread while release and sweep answer on the event loop. Without
+# this they interleave and one update overwrites the other — and a LOST
+# registration leaves a not-kept output that is never swept and can never be
+# released, so it silently becomes a permanent library file.
+_registry_lock = threading.Lock()
 
 # When the current job must be finished by. Set per request, so each job's steps
 # share one budget; Starlette copies the context into its worker thread, which
@@ -326,6 +350,33 @@ def job_slot(job_id: Optional[str] = None):
     finally:
         _job_deadline.reset(token)
         _job_slot.release()
+
+
+@contextmanager
+def probe_slot():
+    """Bound the media work that does not take the job slot.
+
+    Separate from job_slot on purpose: a thumbnail must not queue behind a
+    conversion, so these have their own, wider ceiling rather than the single
+    one. Waiting briefly is better than refusing, because a library grid opens
+    many thumbnails at once and most of them are cache hits that pass straight
+    through."""
+    if not _probe_slot.acquire(timeout=PROBE_WAIT_S):
+        raise HTTPException(
+            status_code=503,
+            detail="The server is busy preparing other previews. Try again shortly.")
+    try:
+        yield
+    finally:
+        _probe_slot.release()
+
+
+def with_probe_slot(handler):
+    @wraps(handler)
+    def wrapper(*args, **kwargs):
+        with probe_slot():
+            return handler(*args, **kwargs)
+    return wrapper
 
 
 def _progress_id(raw: Optional[str]) -> Optional[str]:
@@ -520,6 +571,27 @@ def _open_output(name: str, subdir: Optional[str] = None, *, directory: Optional
             os.close(directory)
 
 
+def _write_durably(path: Path, data: bytes) -> None:
+    """Write bytes and get them onto stable storage before the rename that
+    publishes them. os.replace makes the swap atomic; it does not make the
+    contents durable, so a power loss can leave the published name pointing at
+    an empty file — which for settings.json is the "settings are corrupt" path
+    on next start."""
+    with path.open("wb") as handle:
+        handle.write(data)
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
+def _fsync_directory(path: Path) -> None:
+    """Persist the rename itself, not just the bytes it published."""
+    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
 def _atomic_output_text(name: str, payload: str, subdir: Optional[str] = None) -> None:
     """Write owned metadata via an anchored directory and exclusive temporary file."""
     if Path(name).name != name or name in (".", ".."):
@@ -543,7 +615,10 @@ def _atomic_output_text(name: str, payload: str, subdir: Optional[str] = None) -
         fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=root)
         with os.fdopen(fd, "w") as handle:
             handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
         os.replace(temporary, name, src_dir_fd=root, dst_dir_fd=root)
+        os.fsync(root)
     finally:
         try:
             os.unlink(temporary, dir_fd=root)
@@ -682,7 +757,7 @@ def _zip_response(paths: list[Path], zip_name: str,
                             remaining -= len(chunk)
     except OSError as error:
         shutil.rmtree(archive_dir, ignore_errors=True)
-        raise HTTPException(status_code=507, detail=f"Could not build the archive: {error}")
+        raise HTTPException(status_code=507, detail=f"Could not build the archive: {_redact_paths(str(error))}")
     except BaseException:
         shutil.rmtree(archive_dir, ignore_errors=True)
         raise
@@ -788,6 +863,16 @@ def _reclaim_abandoned_jobs() -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # The entrypoint drops to appuser before exec'ing the service, so arriving
+    # here as uid 0 means something bypassed it — an overridden entrypoint or
+    # command. Everything else assumes an unprivileged service: the data tree's
+    # ownership, the 0600 sidecars, and the no-new-privileges posture. Fail
+    # loudly rather than quietly running the converter as root.
+    if os.geteuid() == 0 and os.environ.get(ALLOW_ROOT_VARIABLE) != "1":
+        raise RuntimeError(
+            "MagicFlow must not run as root. The image entrypoint drops to "
+            "appuser; reaching startup as uid 0 means it was bypassed. Set "
+            f"{ALLOW_ROOT_VARIABLE}=1 only if you know why you need it.")
     _require_library_layout()
     for directory in (INPUT_DIR, OUTPUT_DIR, TMP_DIR, CONFIG_DIR, THUMB_DIR,
                       RECIPE_DIR, STAGING_DIR):
@@ -826,17 +911,56 @@ ALLOWED_ORIGINS = frozenset(
     if origin.strip()
 )
 
+# Names that can only mean this machine, so no third party can have pointed a
+# browser here under one of them.
+LOOPBACK_HOSTNAMES = frozenset({"localhost", "127.0.0.1", "::1"})
+LOOPBACK_SUFFIX = ".localhost"
+ALLOWED_ORIGIN_HOSTNAMES = frozenset(
+    hostname for hostname in
+    (urlsplit(origin).hostname for origin in ALLOWED_ORIGINS) if hostname
+)
+
+
+def _request_hostname(host: Optional[str]) -> str:
+    """The hostname in a Host header, without its port and without the brackets
+    an IPv6 literal arrives in."""
+    raw = (host or "").strip().lower()
+    if not raw:
+        return ""
+    return urlsplit("//" + raw).hostname or ""
+
+
+def _host_is_trusted(host: Optional[str]) -> bool:
+    """True when the name the browser used to reach this app cannot have been
+    chosen by someone else.
+
+    This is what stops DNS rebinding, and it is why Origin alone cannot. An
+    attacker who points a name they own at the loopback address gets a browser
+    to send that name as BOTH Origin and Host, so the two agreeing proves only
+    that the client is self-consistent. A loopback literal cannot be aimed here
+    by a third party's DNS, and an operator who terminates somewhere else says
+    so through MAGICFLOW_ALLOWED_ORIGINS."""
+    hostname = _request_hostname(host)
+    if not hostname:
+        return False
+    if hostname in LOOPBACK_HOSTNAMES or hostname.endswith(LOOPBACK_SUFFIX):
+        return True
+    return hostname in ALLOWED_ORIGIN_HOSTNAMES
+
 
 def _origin_is_trusted(origin: str, host: Optional[str]) -> bool:
     """True when a browser-supplied Origin belongs to this same deployment.
 
     Browsers attach Origin to every cross-origin request and to every non-GET
     request, so comparing it to the Host the request arrived on identifies a
-    same-site write without needing cookies, tokens or an allow-list. An
-    opaque origin ("null", from a sandboxed frame) has no netloc and is
-    therefore never trusted."""
+    same-site write. That comparison is only meaningful once the Host itself is
+    known to be ours, so it is checked here too rather than being left to the
+    middleware ordering. An opaque origin ("null", from a sandboxed frame) has
+    no hostname and is therefore never trusted."""
     if origin.strip().rstrip("/").lower() in ALLOWED_ORIGINS:
         return True
+    if not _host_is_trusted(host):
+        return False
     origin_netloc = urlsplit(origin).netloc.lower()
     return bool(origin_netloc) and origin_netloc == (host or "").strip().lower()
 
@@ -847,8 +971,8 @@ async def reject_oversize_requests(request, call_next):
     read. Without this the multipart parser has already received and spooled the
     whole request — and the handler has already allocated it as a Python
     bytes object — by the time a size check runs. A chunked upload declares no
-    length and is not caught here; the per-file and per-job quotas still apply
-    once the parser has it."""
+    length and is not caught here; LimitRequestBody counts those as they
+    arrive."""
     declared = request.headers.get("content-length")
     if declared and declared.isdigit() and int(declared) > MAX_REQUEST_BYTES:
         return JSONResponse(
@@ -871,6 +995,88 @@ async def block_cross_origin_writes(request, call_next):
                 status_code=403,
                 content={"detail": "Cross-origin request rejected."},
             )
+    return await call_next(request)
+
+
+class _BodyTooLarge(Exception):
+    """Raised out of the receive channel once a body passes its ceiling."""
+
+
+class LimitRequestBody:
+    """Count an incoming body and cut it off at the ceiling.
+
+    Content-Length is the cheap check and runs first, but a chunked request
+    declares no length at all, and the per-file and per-job quotas are read
+    from UploadFile.size — which exists only *after* the multipart parser has
+    spooled the whole body to disk. Bounding the bytes as they are received is
+    what actually stops an unbounded upload from filling the volume."""
+
+    def __init__(self, app, max_bytes: int):
+        self.app = app
+        self.max_bytes = max_bytes
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        received = 0
+        exceeded = False
+        answered = False
+
+        async def counting_receive():
+            nonlocal received, exceeded
+            message = await receive()
+            if message.get("type") == "http.request":
+                received += len(message.get("body", b""))
+                if received > self.max_bytes:
+                    exceeded = True
+                    raise _BodyTooLarge()
+            return message
+
+        async def guarded_send(message):
+            # FastAPI turns any body-parsing failure into "400 error parsing
+            # the body", which would report an oversize upload as a malformed
+            # one. Once the ceiling is hit the app's answer is discarded and
+            # replaced below, so the client is told the actual reason.
+            nonlocal answered
+            if exceeded:
+                return
+            answered = True
+            await send(message)
+
+        try:
+            await self.app(scope, counting_receive, guarded_send)
+        except _BodyTooLarge:
+            pass
+        if exceeded and not answered:
+            response = JSONResponse(
+                status_code=413,
+                content={"detail": f"Request body exceeds the "
+                                   f"{MAX_TOTAL_UPLOAD_BYTES // (1024 * 1024)} MB per-job limit."},
+            )
+            await response(scope, receive, send)
+
+
+app.add_middleware(LimitRequestBody, max_bytes=MAX_REQUEST_BYTES)
+
+
+# Declared last, so it is the outermost middleware and every other check runs
+# on a request that already arrived under a name belonging to this deployment.
+@app.middleware("http")
+async def reject_untrusted_host(request, call_next):
+    """Refuse a request that reached us under someone else's name.
+
+    Reads are deliberately not origin-checked, which is safe only because a
+    foreign page cannot read the response: the browser's own policy withholds
+    it. Rebinding removes that protection by making the attacker's page
+    same-origin with this app, so the library would be readable as well as
+    writable. Pinning the acceptable names closes both halves at once."""
+    if not _host_is_trusted(request.headers.get("host")):
+        return JSONResponse(
+            status_code=421,
+            content={"detail": "This server does not answer to that host name. "
+                               "Reach it on localhost, or set MAGICFLOW_ALLOWED_ORIGINS "
+                               "to the address browsers use."},
+        )
     return await call_next(request)
 
 
@@ -912,11 +1118,19 @@ async def progress(job_id: str):
 # ─────────────────────────────────────────────
 
 def _build_identity() -> dict:
+    """What this build is, for the Settings view and for an operator asking.
+
+    package_snapshot is the Debian archive date the image was built against.
+    It is pinned, so a rebuild alone never picks up a security fix — stating it
+    is what lets someone see how old their package set has become without
+    taking the image apart."""
     manifest = Path(__file__).with_name("release-manifest.json")
     if not manifest.exists():
-        return {"version": "development", "revision": "working-tree", "source_sha256": None}
+        return {"version": "development", "revision": "working-tree",
+                "source_sha256": None, "package_snapshot": None}
     data = json.loads(manifest.read_text())
-    return {key: data[key] for key in ("version", "revision", "source_sha256")}
+    return {key: data[key] for key in
+            ("version", "revision", "source_sha256", "package_snapshot")}
 
 
 @app.get("/config")
@@ -1078,11 +1292,12 @@ async def put_settings(request: Request, settings: dict = Body(...)):
     if previous:
         backup = SETTINGS_FILE.with_name("settings.backup.json")
         backup_tmp = backup.with_suffix(".tmp")
-        backup_tmp.write_bytes(previous)
+        _write_durably(backup_tmp, previous)
         backup_tmp.replace(backup)
     tmp = SETTINGS_FILE.with_suffix(".json.tmp")
-    tmp.write_text(payload)
+    _write_durably(tmp, payload.encode("utf-8"))
     tmp.replace(SETTINGS_FILE)
+    _fsync_directory(CONFIG_DIR)
     return {"saved": True, "revision": hashlib.sha256(payload.encode()).hexdigest()}
 
 
@@ -1100,6 +1315,16 @@ def _reject_reserved_output_name(stem: str) -> None:
             status_code=400,
             detail=f"Output name cannot start with '{TMP_OUTPUT_PREFIX}' (reserved).",
         )
+
+
+def _reject_overlong_custom_name(custom_name: str) -> None:
+    """Refuse a name the caller has to fix rather than quietly changing it.
+    sanitize_filename caps its result, so without this a 400-character name
+    silently becomes a different, shorter one than the caller asked for."""
+    if len(custom_name) > MAX_FILENAME_LENGTH:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Output name must be at most {MAX_FILENAME_LENGTH} characters.")
 
 
 def _read_temp_registry() -> dict:
@@ -1131,9 +1356,10 @@ def _register_temp_output(output_name: str, ttl_s: int = TEMP_OUTPUT_TTL_S) -> N
     """Claim ownership of a not-kept output. Only a registered file is ever
     swept or accepted by the release endpoint, so this is the single point that
     decides an output is disposable."""
-    entries = _read_temp_registry()
-    entries[output_name] = {"expires": time.time() + ttl_s}
-    _write_temp_registry(entries)
+    with _registry_lock:
+        entries = _read_temp_registry()
+        entries[output_name] = {"expires": time.time() + ttl_s}
+        _write_temp_registry(entries)
 
 
 def _remove_output_artifacts(output_name: str) -> None:
@@ -1166,23 +1392,24 @@ def _sweep_tmp_outputs() -> None:
     are considered, and only against their own recorded expiry — a file's name
     and mtime grant no permission to delete it, so a kept output can never be
     swept. Runs at startup and before each /files listing."""
-    entries = _read_temp_registry()
-    if not entries:
-        return
-    now = time.time()
-    surviving = {}
-    for name, meta in entries.items():
-        expires = meta.get("expires", 0) if isinstance(meta, dict) else 0
-        if not _regular_output(name):
-            if not _discard_temp_output(name):
-                surviving[name] = meta  # non-regular entries are never removed
-            continue
-        if now < expires:
-            surviving[name] = meta
-        elif not _discard_temp_output(name):
-            surviving[name] = meta
-    if len(surviving) != len(entries):
-        _write_temp_registry(surviving)
+    with _registry_lock:
+        entries = _read_temp_registry()
+        if not entries:
+            return
+        now = time.time()
+        surviving = {}
+        for name, meta in entries.items():
+            expires = meta.get("expires", 0) if isinstance(meta, dict) else 0
+            if not _regular_output(name):
+                if not _discard_temp_output(name):
+                    surviving[name] = meta  # non-regular entries are never removed
+                continue
+            if now < expires:
+                surviving[name] = meta
+            elif not _discard_temp_output(name):
+                surviving[name] = meta
+        if len(surviving) != len(entries):
+            _write_temp_registry(surviving)
 
 
 def _log_unowned_legacy_outputs() -> None:
@@ -1433,15 +1660,16 @@ async def release_temp_file(filename: str):
     safe = sanitize_filename(filename)
     if safe != filename:
         raise HTTPException(status_code=400, detail="Invalid filename.")
-    entries = _read_temp_registry()
-    if safe not in entries:
-        raise HTTPException(status_code=403, detail="Not a temporary output.")
-    if not _regular_output(safe):
-        raise HTTPException(status_code=404, detail="File not found.")
-    if not _discard_temp_output(safe):
-        raise HTTPException(status_code=500, detail="Could not release the file.")
-    entries.pop(safe, None)
-    _write_temp_registry(entries)
+    with _registry_lock:
+        entries = _read_temp_registry()
+        if safe not in entries:
+            raise HTTPException(status_code=403, detail="Not a temporary output.")
+        if not _regular_output(safe):
+            raise HTTPException(status_code=404, detail="File not found.")
+        if not _discard_temp_output(safe):
+            raise HTTPException(status_code=500, detail="Could not release the file.")
+        entries.pop(safe, None)
+        _write_temp_registry(entries)
     return {"released": safe}
 
 
@@ -1497,6 +1725,7 @@ async def delete_files(payload: dict = Body(...)):
 
 
 @app.post("/files/archive")
+@with_probe_slot
 def archive_files(payload: dict = Body(...)):
     """Stream a ZIP of the selected outputs. The archive is built on the scratch
     volume and streamed from there (see _zip_response), so its memory cost does
@@ -1719,6 +1948,7 @@ def convert(
         if keep_output:
             output_name = f"magicflow_{storage_id}{out_ext}"
             if custom_name:
+                _reject_overlong_custom_name(custom_name)
                 safe_custom = sanitize_filename(custom_name)
                 safe_stem = safe_custom.rsplit(".", 1)[0] if "." in safe_custom else safe_custom
                 _reject_reserved_output_name(safe_stem)
@@ -1852,8 +2082,12 @@ def convert(
         raise
     except subprocess.TimeoutExpired:
         raise HTTPException(status_code=504, detail="Conversion timed out after 120 seconds.")
+    except ValueError as error:
+        # A parameter combination the builders refuse — an ICO geometry, an
+        # unsupported AVIF — is the caller's to fix, not an internal failure.
+        raise HTTPException(status_code=400, detail=_redact_paths(str(error)))
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc))
+        raise _unexpected_failure(exc)
     finally:
         # Covers every exit including a timeout: an unpublished encode leaves
         # nothing behind, published or not.
@@ -1870,14 +2104,38 @@ def convert(
 # Explode (animation / multi-frame image → ZIP of still frames)
 # ─────────────────────────────────────────────
 
+# Encoder messages name the scratch files they were handed. The message is
+# worth returning — it usually says what was actually wrong — but the paths are
+# the server's business and were disclosing the staging descriptor and job id.
+_INTERNAL_PATH = re.compile(r"""/(?:data|proc|tmp|app)[^\s'"]*""")
+
+
+def _redact_paths(text: str) -> str:
+    return _INTERNAL_PATH.sub("<path>", text)
+
+
+def _unexpected_failure(exc: BaseException) -> HTTPException:
+    """Log the real cause; hand the caller a reference, not the internals.
+
+    str(exc) was returned verbatim, so any unanticipated error reflected
+    whatever it happened to mention — internal paths included — to whoever
+    made the request."""
+    reference = uuid.uuid4().hex[:12]
+    print(f"[magicflow] unhandled job failure {reference}: {exc!r}", flush=True)
+    traceback.print_exc()
+    return HTTPException(
+        status_code=500,
+        detail=f"The job failed unexpectedly. Server log reference {reference}.")
+
+
 def _run_or_500(cmd: list[str], job_tmp: Path, run_env: dict, label: str):
-    """Run one step of a job, raising HTTP 500 with stderr detail on failure.
+    """Run one step of a job, raising HTTP 500 with redacted stderr on failure.
     The step's timeout is whatever the job has left, so many steps cannot add up
     past the job's budget (see _step_timeout)."""
     r = _run_subprocess(cmd, _step_timeout(), cwd=str(job_tmp), env=run_env)
     if r.returncode != 0:
         detail = r.stderr.strip() or r.stdout.strip() or "Unknown error."
-        raise HTTPException(status_code=500, detail=f"{label}: {detail}")
+        raise HTTPException(status_code=500, detail=f"{label}: {_redact_paths(detail)}")
     return r
 
 
@@ -2534,6 +2792,7 @@ def _read_frame_delays(path: str) -> Optional[list[int]]:
 # ─────────────────────────────────────────────
 
 @app.post("/inspect")
+@with_probe_slot
 def inspect(file: UploadFile = File(...)):
     content = _read_upload(file, "File")
     if not content:
@@ -2733,8 +2992,12 @@ def explode(
         raise
     except subprocess.TimeoutExpired:
         raise HTTPException(status_code=504, detail="Extraction timed out after 120 seconds.")
+    except ValueError as error:
+        # A parameter combination the builders refuse — an ICO geometry, an
+        # unsupported AVIF — is the caller's to fix, not an internal failure.
+        raise HTTPException(status_code=400, detail=_redact_paths(str(error)))
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc))
+        raise _unexpected_failure(exc)
     finally:
         shutil.rmtree(job_input, ignore_errors=True)
         shutil.rmtree(job_tmp, ignore_errors=True)
@@ -2810,6 +3073,7 @@ def convert_image(
         if keep_output:
             output_name = f"magicflow_{storage_id}{out_ext}"
             if custom_name:
+                _reject_overlong_custom_name(custom_name)
                 safe_custom = sanitize_filename(custom_name)
                 safe_stem = safe_custom.rsplit(".", 1)[0] if "." in safe_custom else safe_custom
                 _reject_reserved_output_name(safe_stem)
@@ -2871,8 +3135,12 @@ def convert_image(
         raise
     except subprocess.TimeoutExpired:
         raise HTTPException(status_code=504, detail="Conversion timed out after 120 seconds.")
+    except ValueError as error:
+        # A parameter combination the builders refuse — an ICO geometry, an
+        # unsupported AVIF — is the caller's to fix, not an internal failure.
+        raise HTTPException(status_code=400, detail=_redact_paths(str(error)))
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc))
+        raise _unexpected_failure(exc)
     finally:
         if staging_fd is not None:
             try:
@@ -3042,6 +3310,7 @@ def reconvert(
         if keep_output:
             output_name = f"magicflow_{storage_id}{out_ext}"
             if custom_name:
+                _reject_overlong_custom_name(custom_name)
                 safe_custom = sanitize_filename(custom_name)
                 safe_stem = safe_custom.rsplit(".", 1)[0] if "." in safe_custom else safe_custom
                 _reject_reserved_output_name(safe_stem)
@@ -3157,8 +3426,12 @@ def reconvert(
         raise
     except subprocess.TimeoutExpired:
         raise HTTPException(status_code=504, detail="Re-conversion timed out after 120 seconds.")
+    except ValueError as error:
+        # A parameter combination the builders refuse — an ICO geometry, an
+        # unsupported AVIF — is the caller's to fix, not an internal failure.
+        raise HTTPException(status_code=400, detail=_redact_paths(str(error)))
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc))
+        raise _unexpected_failure(exc)
     finally:
         if staging_fd is not None:
             try:
@@ -3300,8 +3573,14 @@ def thumb(filename: str):
         cache_path = THUMB_DIR / f"{safe}.contained-{mtime}.jpg"
         if cache_path.exists() or cache_path.is_symlink():
             return _PinnedFileResponse(_open_output(cache_path.name, directory=THUMB_DIR), media_type="image/jpeg")
+        # The probe slot bounds how many renders run at once; this bounds what
+        # each one may copy. Without it four concurrent thumbnails of very
+        # large outputs still snapshot all four into scratch before any
+        # decoder runs. Same ceiling the comparison preview uses.
+        if info.st_size > MAX_TOTAL_UPLOAD_BYTES:
+            raise HTTPException(status_code=413, detail="This file is too large to thumbnail.")
         TMP_DIR.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(dir=TMP_DIR) as job:
+        with probe_slot(), tempfile.TemporaryDirectory(dir=TMP_DIR) as job:
             source = _snapshot_output(safe, Path(job), handle)
             return _render_thumb(source, safe, mtime)
 

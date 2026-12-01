@@ -155,6 +155,32 @@ class RetentionTest(unittest.TestCase):
 
     # ── Only registered entries expire ───────────────────────────────────────
 
+    def test_concurrent_registrations_do_not_overwrite_each_other(self):
+        """Claiming an output is read-modify-write, and the callers run at the
+        same time: producers in worker threads, release and sweep on the event
+        loop. Unsynchronised this lost most of the updates, and a lost one
+        leaves a not-kept output that is never swept and never releasable —
+        it quietly becomes permanent."""
+        import threading
+        main._write_temp_registry({})
+        workers, per_worker = 8, 25
+        begin = threading.Barrier(workers)
+
+        def claim(index):
+            begin.wait()
+            for n in range(per_worker):
+                main._register_temp_output(f"magicflow_tmp_w{index}_{n}.gif")
+
+        threads = [threading.Thread(target=claim, args=(i,)) for i in range(workers)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=60)
+        stored = main._read_temp_registry()
+        self.assertEqual(len(stored), workers * per_worker,
+                         f"{workers * per_worker - len(stored)} registrations were lost")
+        main._write_temp_registry({})
+
     def test_registered_temporary_expires_once_its_recorded_expiry_passes(self):
         name = f"{main.TMP_OUTPUT_PREFIX}expired.png"
         (main.OUTPUT_DIR / name).write_bytes(tiny_png())

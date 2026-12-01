@@ -22,6 +22,9 @@ def container_command(image, name, run_id, code):
             '--network', 'none', '--read-only', '--security-opt', 'no-new-privileges:true',
             '--memory', '3g', '--cpus', '2', '--pids-limit', '512',
             '--tmpfs', '/data:rw,size=3g', '--tmpfs', '/tmp:rw,size=512m',
+            # Tests drive the app directly with --entrypoint, which bypasses
+            # the privilege drop the real entrypoint performs.
+            '--env', 'MAGICFLOW_ALLOW_ROOT=1',
             '--mount', f'type=bind,source={ROOT / "tests"},target=/tests,readonly',
             '--entrypoint', 'python3', image, '-I', '-c', code]
 

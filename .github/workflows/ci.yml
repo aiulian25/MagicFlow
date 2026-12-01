@@ -2,6 +2,10 @@ name: Regression checks
 on:
   push:
   pull_request:
+  # The Debian snapshot is pinned, so a rebuild never picks up a security fix
+  # on its own. This is what notices that the pin has gone stale.
+  schedule:
+    - cron: '17 6 * * 1'
   workflow_dispatch:
     inputs:
       fidelity:
@@ -102,5 +106,34 @@ jobs:
         if: always()
         with:
           name: fidelity-logs
+          path: test-results/
+          retention-days: 7
+
+  # Fails when a HIGH/CRITICAL fix exists that the pinned snapshot does not
+  # carry. Unfixable findings are expected and are listed in the release notes;
+  # a FIXABLE one means the pin in Dockerfile/build/inputs.json needs bumping.
+  vulnerabilities:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Build the locked image
+        run: |
+          mkdir -p test-results
+          MAGICFLOW_VERSION=ci MAGICFLOW_BUILD_IMAGE=magicflow:ci scripts/build-release.sh --network host > test-results/build.log 2>&1
+      - name: Fail on any HIGH/CRITICAL that upstream has already fixed
+        uses: aquasecurity/trivy-action@dc5a429b52fcf669ce959baa2c2dd26090d2a6c4 # v0.32.0
+        with:
+          image-ref: magicflow:ci
+          scanners: vuln
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: '1'
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: vulnerability-logs
           path: test-results/
           retention-days: 7

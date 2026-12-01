@@ -211,6 +211,44 @@ class ResourceLimitTest(unittest.TestCase):
             self.assertEqual(error.code, 413)
             self.assertIn("per-job limit", json.loads(error.read())["detail"])
 
+    def test_a_body_with_no_declared_length_is_still_bounded(self):
+        """Content-Length is the cheap check, but a chunked upload has none,
+        and the per-file and per-job quotas are read from UploadFile.size —
+        which exists only once the parser has spooled the whole body to disk.
+        Counting the bytes as they arrive is what actually bounds it.
+
+        Driven as ASGI rather than over a socket so the ceiling can be small:
+        the real one is a gigabyte, and streaming that is not a unit test."""
+        import asyncio
+        ceiling = 4096
+        delivered = []
+
+        async def drain_then_answer(scope, receive, send):
+            while (await receive()).get("more_body"):
+                pass
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            await send({"type": "http.response.body", "body": b"ok"})
+
+        async def exercise(chunk_count):
+            pending = [{"type": "http.request", "body": b"Z" * 1024, "more_body": True}
+                       for _ in range(chunk_count)]
+            pending.append({"type": "http.request", "body": b"", "more_body": False})
+            async def receive():
+                return pending.pop(0)
+            async def send(message):
+                delivered.append(message)
+            await main.LimitRequestBody(drain_then_answer, max_bytes=ceiling)(
+                {"type": "http"}, receive, send)
+
+        asyncio.run(exercise(ceiling // 1024 + 2))   # past the ceiling
+        self.assertEqual(delivered[0]["status"], 413,
+                         "an undeclared, over-ceiling body was not refused")
+
+        delivered.clear()
+        asyncio.run(exercise(1))                      # comfortably within it
+        self.assertEqual(delivered[0]["status"], 200,
+                         "a body within the ceiling must pass through untouched")
+
     def test_a_normal_upload_is_unaffected(self):
         status, payload = post("/convert",
                                {"format": "gif", "keep_output": "true",

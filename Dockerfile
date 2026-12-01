@@ -12,7 +12,7 @@ RUN npm ci --ignore-scripts --no-audit --no-fund \
     && npx tailwindcss -c tailwind.config.js -i in.css -o tailwind.css --minify
 
 # ── Stage 2: the application image ────────────────────────────────────────────
-FROM python:3.12-slim-bookworm@sha256:e697c81897302a4c4333bade000d98038fbb21eb064f8ee1fd42d02ebcd9d337
+FROM python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64
 
 # Install system dependencies
 # ffmpeg provides the delegate ImageMagick-6 uses to (de)code APNG.
@@ -20,10 +20,10 @@ FROM python:3.12-slim-bookworm@sha256:e697c81897302a4c4333bade000d98038fbb21eb06
 # (Extract / Re-convert of a MagicFlow-made PDF).
 # Freeze the whole Debian dependency graph, retaining signature verification.
 COPY scripts/fetch-debs.py /tmp/fetch-debs.py
-RUN sed -i 's|http://deb.debian.org/debian-security|https://snapshot.debian.org/archive/debian-security/20261102T000000Z|; s|http://deb.debian.org/debian|https://snapshot.debian.org/archive/debian/20261102T000000Z|' /etc/apt/sources.list.d/debian.sources \
+RUN sed -i 's|http://deb.debian.org/debian-security|https://snapshot.debian.org/archive/debian-security/20261201T000000Z|; s|http://deb.debian.org/debian|https://snapshot.debian.org/archive/debian/20261201T000000Z|' /etc/apt/sources.list.d/debian.sources \
     && apt-get -o Acquire::Check-Valid-Until=false -o Acquire::Retries=2 -o Acquire::https::Timeout=30 -o Acquire::ForceIPv4=true update \
-    && python3 /tmp/fetch-debs.py imagemagick libwebp-dev webp ffmpeg ghostscript curl libavif-bin \
-    && apt-get install -y --no-download --no-install-recommends imagemagick libwebp-dev webp ffmpeg ghostscript curl libavif-bin \
+    && python3 /tmp/fetch-debs.py --upgrade imagemagick libwebp-dev webp ffmpeg ghostscript curl libavif-bin \
+    && apt-get dist-upgrade -y --no-download --no-install-recommends imagemagick libwebp-dev webp ffmpeg ghostscript curl libavif-bin \
     && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/* /tmp/fetch-debs.py
 
 # Tune the ImageMagick-6 security policy:

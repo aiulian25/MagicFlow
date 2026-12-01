@@ -16,7 +16,18 @@ for stanza in subprocess.check_output(['apt-cache', 'dumpavail'], text=True).spl
     fields = dict(line.split(': ', 1) for line in stanza.splitlines() if ': ' in line and not line.startswith(' '))
     if 'Filename' in fields and 'SHA256' in fields:
         checksums[Path(fields['Filename']).name] = fields['SHA256']
-uris = subprocess.check_output(['apt-get', '--print-uris', '--yes', '--download-only', '--no-install-recommends', 'install', *sys.argv[1:]], text=True)
+packages = sys.argv[1:]
+# Pinning the snapshot freezes the packages we install, but says nothing about
+# the ones the base image already carries: zlib, pam and friends stay at
+# whatever that layer shipped, so a newer snapshot never reaches them.
+# `dist-upgrade <packages>` resolves the upgrade and the install together, in
+# ONE pass, which is what the caller must then execute: planning them
+# separately prices the install against a system the upgrade has not changed
+# yet, and the fetched set no longer matches what apt asks for.
+verb = 'dist-upgrade' if packages and packages[0] == '--upgrade' else 'install'
+if verb == 'dist-upgrade':
+    packages = packages[1:]
+uris = subprocess.check_output(['apt-get', '--print-uris', '--yes', '--download-only', '--no-install-recommends', verb, *packages], text=True)
 requests = [shlex.split(line) for line in uris.splitlines() if line.startswith("'")]
 def fetch(request):
     url, name, size, *_ = request
